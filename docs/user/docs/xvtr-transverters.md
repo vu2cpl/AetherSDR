@@ -61,8 +61,10 @@ to check transverter drive with a carrier; set the transverter's **Max Power
 ### Transverters on a networked Icom
 
 On a single-receiver networked Icom, **Settings → Radio Setup... →
-Transverters** shows a table that AetherSDR stores for that radio. (The
-dual-receiver IC-7610, IC-7760, IC-7851 and IC-9700 are not served.) The radio only ever tunes the IF;
+Transverters** shows a table that AetherSDR stores for that radio. (On macOS,
+Radio Setup is in the application menu: **AetherSDR → Preferences…**. The
+dual-receiver IC-7610, IC-7760, IC-7851 and IC-9700 are not served.) The radio
+only ever tunes the IF;
 AetherSDR adds the LO, so the VFO, the panadapter, spots, TCI and CAT show the
 operating (RF) frequency.
 
@@ -112,8 +114,9 @@ is active:
 
 Max Power is a percentage of the radio's power setting, not watts: the same
 percentage is a different power on an IC-705 running from its battery and from
-an external supply. Work out the percentage for the supply you use, and start
-low.
+an external supply, and the output is not exactly proportional (one IC-705 on
+an external supply gave about 0.7 W at 5%). Measure the output into a dummy
+load at the percentage you choose, and start low.
 
 The radio's own PTT, VOX and front-panel key are outside AetherSDR's control.
 AetherSDR lowers the radio's power when the transverter becomes active, but it
