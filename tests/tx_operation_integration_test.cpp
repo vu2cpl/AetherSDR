@@ -4326,6 +4326,47 @@ void tciCwMsgAfterAStopReachesTheFlexWire()
     settle();
     check(tcp.filter(QStringLiteral("VU2OLD")).isEmpty(),
           "a cw_macros_stop cancels a message still waiting for the stop before it");
+
+    // aethersdr-agent review of 95f832aae: a stop that does not go through
+    // CWX (Stop / emergency stop, the TX timeout) cancels a waiting message
+    // too, even when no CWX text is left to clear. Settle past the 2 s bound
+    // so a message that survived would have been sent either way.
+    const auto settleLong = [] {
+        QElapsedTimer t;
+        t.start();
+        while (t.elapsed() < 2300) {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        }
+    };
+    // The operator's TCI PTT (no CWX) is stopped; a cw_msg arrives and waits
+    // for that stop. The operator then presses Stop: nothing CWX is active,
+    // so only RadioModel::transmitStopCount() can cancel the message.
+    tcp.clear();
+    send(QStringLiteral("trx:0,true;"));
+    const TxCoordinator::Operation stopped = f.radio.transmitOperation();
+    TxOperationIntegrationTestAccess::coordinator(f.radio).emergencyStop();
+    TxOperationIntegrationTestAccess::nativeTciText(server, client, QStringLiteral("cw_msg:0,_,VU2EMG,5NN;"));
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+    check(!f.radio.cwxActive() && tcp.filter(QStringLiteral("VU2EMG")).isEmpty(),
+          "the message waits for the stop and no CWX text is active");
+    const quint64 clearsBefore = f.radio.cwxModel().clearCount();
+    f.radio.emergencyTransmitStop();
+    check(f.radio.cwxModel().clearCount() == clearsBefore,
+          "the emergency stop clears no CWX text, so only the stop count can cancel the message");
+    (void)TxOperationIntegrationTestAccess::coordinator(f.radio).acknowledgeStopped(stopped);
+    settleLong();
+    check(tcp.filter(QStringLiteral("VU2EMG")).isEmpty(),
+          "an emergency stop cancels a cw_msg still waiting for admission");
+
+    // After that stop a new message is the operator's new intent: it keys.
+    tcp.clear();
+    send(QStringLiteral("cw_msg:0,_,VU2NEW,5NN;"));
+    if (tcp.filter(QStringLiteral("VU2NEW")).isEmpty()) {
+        settleLong();
+    }
+    check(tcp.filter(QStringLiteral("cwx send")).filter(QStringLiteral("VU2NEW")).size() == 1,
+          "a cw_msg sent after the emergency stop still reaches the radio");
 }
 
 void tciHostModulationIgnoresDaxSelection()
