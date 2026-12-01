@@ -1164,8 +1164,9 @@ QString TciProtocol::cmdCwMacrosSpeed(const QStringList& args, bool /*isSet*/)
 }
 
 namespace {
-// Bumped by every cw_msg long form and by cw_macros_stop, so a message still
-// waiting below is dropped when a newer message or a stop overtakes it.
+// Bumped by every cw_msg long form, so a message still waiting below is
+// dropped when a newer message overtakes it. Shared by all TCI clients, like
+// the radio's keyer: a newer message from any client replaces this one.
 // GUI thread only, where TciServer and RadioModel live.
 quint64 g_cwMsgGeneration = 0;
 constexpr int kCwMsgAdmissionRetryMs = 10;
@@ -1177,18 +1178,34 @@ constexpr int kCwMsgAdmissionAttempts = 200;   // 2 s
 // and lost (RUMlogNG on a FLEX-6600, 2026-12-01: `cwx clear` and no
 // `cwx send`). Wait for both to clear, briefly, then send. Past the bound,
 // send anyway, so a refusal is logged rather than the message vanishing.
+//
+// Any stop while it waits cancels it: an operator's Esc in the CWX panel, a
+// control action, a TCI cw_macros_stop from any client or RadioModel's own
+// clear all go through CwxModel::clearBuffer(), so its clearCount() moves.
 void sendCwMsgWhenAdmitted(QPointer<RadioModel> model, const QString& text,
-                           quint64 generation, int attemptsLeft)
+                           quint64 generation, quint64 clears, int attemptsLeft)
 {
-    if (!model || generation != g_cwMsgGeneration) {
+    if (!model || generation != g_cwMsgGeneration
+        || model->cwxModel().clearCount() != clears) {
         return;
     }
     const bool blocked = model->transmitRecovering() || model->transmitWritesInFlight();
     if (blocked && attemptsLeft > 0) {
         QTimer::singleShot(kCwMsgAdmissionRetryMs, model.data(),
-                           [model, text, generation, attemptsLeft] {
-            sendCwMsgWhenAdmitted(model, text, generation, attemptsLeft - 1);
+                           [model, text, generation, clears, attemptsLeft] {
+            sendCwMsgWhenAdmitted(model, text, generation, clears, attemptsLeft - 1);
         });
+        return;
+    }
+    // The checks cmdCwMsg made may be up to 2 s old: the session or the
+    // radio's keyer can have changed since. acquire() still gates the send.
+    if (!model->hasRadioSideCwKeyer()) {
+        qCWarning(lcCat) << "TCI: cw_msg dropped \u2014 radio has no radio-side CW keyer";
+        return;
+    }
+    const QString rejection = model->cwTextValidationError(text);
+    if (!rejection.isEmpty()) {
+        qCWarning(lcCat) << "TCI: cw_msg dropped:" << rejection;
         return;
     }
     if (blocked) {
@@ -1245,7 +1262,8 @@ QString TciProtocol::cmdCwMsg(const QStringList& args)
         if (model->cwxActive()) {
             model->cwxModel().clearBuffer();
         }
-        sendCwMsgWhenAdmitted(model, text, generation, kCwMsgAdmissionAttempts);
+        sendCwMsgWhenAdmitted(model, text, generation, model->cwxModel().clearCount(),
+                              kCwMsgAdmissionAttempts);
     }, Qt::QueuedConnection);
     return {};
 }
@@ -1275,16 +1293,20 @@ QString TciProtocol::cwMsgTextFromArgs(const QStringList& args, int trxCount)
     QString callsign = args.value(2).trimmed();
     const qsizetype dollar = callsign.lastIndexOf(QLatin1Char('$'));
     if (dollar >= 0) {
+        // `CALL$N` repeats the call N times. Anything else after the `$`
+        // (`$10`, `$X`, a bare `$`) fails closed rather than keying a `$`.
         bool ok = false;
-        const int times = callsign.mid(dollar + 1).toInt(&ok);
-        if (ok && times >= 1 && times <= 9) {
-            const QString call = callsign.left(dollar).trimmed();
-            QStringList repeated;
-            for (int i = 0; i < times; ++i) {
-                repeated << call;
-            }
-            callsign = repeated.join(QLatin1Char(' '));
+        const QString count = callsign.mid(dollar + 1);
+        const int times = count.toInt(&ok);
+        if (!ok || count.size() != 1 || times < 1 || times > 9) {
+            return {};
         }
+        const QString call = callsign.left(dollar).trimmed();
+        QStringList repeated;
+        for (int i = 0; i < times; ++i) {
+            repeated << call;
+        }
+        callsign = repeated.join(QLatin1Char(' '));
     }
     // The suffix is the rest; a literal comma arrives escaped, but rejoin in
     // case a client sent one bare.
@@ -1877,8 +1899,7 @@ QString TciProtocol::cmdCwMacrosStop()
         if (!model->hasRadioSideCwKeyer()) {
             return;
         }
-        ++g_cwMsgGeneration;   // a cw_msg waiting for admission must not follow a stop
-        model->cwxModel().clearBuffer();
+        model->cwxModel().clearBuffer();   // also cancels a cw_msg waiting for admission
     }, Qt::QueuedConnection);
     return {};
 }
