@@ -1063,6 +1063,9 @@ public:
     TxGrantManager* independentTxGrants();
     bool independentTxReady() const;
     bool transmitRecovering() const { return m_txCoordinator.recovering(); }
+    // A transmit write (for example a CWX clear) is queued or being written.
+    // TxCoordinator::acquire() refuses new TX until it returns.
+    bool transmitWritesInFlight() const { return m_txCoordinator.hasInFlightDispatches(); }
     bool transmitOwnershipPending() const { return m_txCoordinator.hasOwnership(); }
     // Idle for a non-keying selection (DAX TX stream, TCI TX antenna): no TX
     // ownership, or only a locally completed over still awaiting qualified
