@@ -18,6 +18,7 @@
 #include "FloatingRestorePolicy.h"
 #include "FramelessMessageBox.h"
 #include "MixerControlAvailability.h"
+#include "PcMicGain.h"
 #include "PhoneCwApplet.h"
 #include "PersistentDialog.h"
 #include "SpectrumOverlayMenu.h"
@@ -49,6 +50,7 @@
 #include "MainWindowHelpers.h"
 #include "PanadapterApplet.h"
 #include "PanFrameGuard.h"
+#include "PanLayoutShrinkPolicy.h"
 #include "CatControlApplet.h"
 #include "models/ReceiverSlotCount.h"
 #include "ClientChainApplet.h"
@@ -148,20 +150,6 @@ void MainWindow::refreshNetworkQualityIndicators()
 }
 
 namespace {
-QString defaultPanLayoutForCount(int panCount)
-{
-    static const QMap<int, QString> kDefaultLayouts = {
-        {1, QStringLiteral("1")},
-        {2, QStringLiteral("2v")},
-        {3, QStringLiteral("2h1")},
-        {4, QStringLiteral("2x2")},
-        {5, QStringLiteral("3h2")},
-        {6, QStringLiteral("2x3")},
-        {7, QStringLiteral("4h3")},
-        {8, QStringLiteral("2x4")}
-    };
-    return kDefaultLayouts.value(panCount, QStringLiteral("1"));
-}
 constexpr qint64 kXvtrWaterfallDecisionLogIntervalMs = 20000;
 constexpr int kProfileLoadMinRenderableFrameBins = 128;
 
@@ -705,6 +693,8 @@ void MainWindow::wireDiscovery()
     // ── Wire up discovery ──────────────────────────────────────────────────
     connect(&m_discovery, &RadioDiscovery::radioDiscovered,
             m_connPanel, &ConnectionPanel::onRadioDiscovered);
+    connect(m_connPanel, &ConnectionPanel::remoteEngineRestored,
+            this, &MainWindow::maybeAutoConnectToDiscoveredRadio);
 
     // aetherd Gap B (Step 2b-2): Hermes-Lite 2 radios answer HPSDR discovery on
     // UDP/1024, which the Flex discovery above never sees. Feed them into the
@@ -1367,13 +1357,10 @@ void MainWindow::updateExperimentalRadioSupport(bool connected, bool identityWai
     const quint64 generation = ++m_experimentalRadioSupportGeneration;
 
     // The Icom transport is connected before CI-V 19 00 identifies the radio.
-    // Showing the family-wide warning on that first edge makes an IC-7300MK2
-    // flash an EXPERIMENTAL badge and modal before its verified 0xB6 identity
-    // arrives. Keep the chrome quiet while identity is in flight. If the radio
-    // never identifies, fall back to the family warning after the backend's
-    // five-attempt discovery window so an unknown Icom is not promoted by
-    // omission. A wake reconnect retries identity for far longer, so it holds
-    // until the wake ends instead (see the radioWakeProgress hook).
+    // Wait for verified identity before showing a badge or notice on connect.
+    // If identity is still unknown after the backend's five discovery attempts,
+    // show the family warning. A wake reconnect retries identity for longer,
+    // so wait until the wake ends (see the radioWakeProgress hook).
     const ExperimentalRadioIdentityHold hold = connected
         ? experimentalRadioIdentityHold(family, model,
                                         m_radioModel.radioWakeActive(),
@@ -1537,6 +1524,8 @@ void MainWindow::wireRadioModel()
             this, &MainWindow::syncClientMonitorLevel);
     connect(&m_radioModel, &RadioModel::capabilitiesChanged,
             this, [this] { refreshPanZoomControls(); });
+    connect(&m_radioModel, &RadioModel::capabilitiesChanged,
+            this, &MainWindow::onViewLockCapabilitiesChanged);
     connect(&m_radioModel, &RadioModel::capabilitiesChanged, m_audio,
             [this](bool connected, const RadioCapabilities& capabilities) {
         const auto policy = connected ? capabilities.receiveAudioPlayout : std::nullopt;
@@ -1862,10 +1851,10 @@ void MainWindow::wireRadioModel()
         // radio owns the actual input path. Starting QAudioSource here on
         // macOS pins Bluetooth output in telephony mode.
         if (m_radioModel.transmitModel().micSelection() == "PC") {
-            // Restore PC mic gain from client-side settings (radio has no
-            // hardware gain stage for PC input — client-authoritative)
-            int gain = AppSettings::instance().value("PcMicGain", 100).toInt();
-            m_audio->setPcMicGain(gain);
+            // Apply the client-side PC mic gain (the radio has no hardware
+            // gain stage for PC input): the saved value, or unity on a
+            // host-modulating radio (pcMicGainPercent).
+            m_audio->setPcMicGain(pcMicGainPercent(m_radioModel.transmitModel()));
             if (!m_audio->isTxStreaming()) {
                 audioStartTx(m_radioModel.radioAddress(), 4991);
             }
@@ -1874,6 +1863,10 @@ void MainWindow::wireRadioModel()
         }
         qDebug() << "MainWindow: remote audio TX stream ID set to" << Qt::hex << streamId;
     });
+    // Connected ahead of the capture start/stop below: the gain is in place
+    // before capture starts.
+    bindPcMicGain(m_radioModel.transmitModel(), this,
+                  [this](int percent) { m_audio->setPcMicGain(percent); });
     // Start/stop PC audio TX when mic_selection changes
     connect(&m_radioModel.transmitModel(), &TransmitModel::micStateChanged,
             this, [this]() {
@@ -1885,9 +1878,6 @@ void MainWindow::wireRadioModel()
         }, Qt::QueuedConnection);
 #endif
         if (m_radioModel.transmitModel().micSelection() == "PC") {
-            // Restore PC mic gain from client-side settings
-            int gain = AppSettings::instance().value("PcMicGain", 100).toInt();
-            m_audio->setPcMicGain(gain);
             // Only start if a TX stream is already assigned (avoid streamId=0).
             // Voice TX (USB/LSB/AM/FM) flows over remote_audio_tx, NOT dax_tx —
             // gating solely on txStreamId() (the dax_tx id) meant that when no
@@ -1898,8 +1888,6 @@ void MainWindow::wireRadioModel()
                 audioStartTx(m_radioModel.radioAddress(), 4991);
             }
         } else {
-            // Reset to full gain — radio handles hardware mic gain
-            m_audio->setPcMicGain(100);
             audioStopTx();
         }
         // PooDoo Audio readiness indicator — turn the chain widget's
@@ -2084,10 +2072,12 @@ void MainWindow::wireRadioModel()
             }
         });
         m_iambicKeyer->setOnRoutedKeyDownChange([this](bool down,
-                std::chrono::steady_clock::time_point when, const TxCoordinator::Request& input) {
+                std::chrono::steady_clock::time_point when, std::chrono::steady_clock::time_point releaseAt,
+                const TxCoordinator::Request& input) {
             m_radioModel.queueProducerCwKeyEdge(input, down, QStringLiteral("cw:iambic-keyer"),
                 m_lastCwPaddleTraceId.load(std::memory_order_relaxed),
-                m_lastCwPaddleSourceMs.load(std::memory_order_relaxed), when);
+                m_lastCwPaddleSourceMs.load(std::memory_order_relaxed), when,
+                /*hostTextGates=*/false, {}, releaseAt);
         });
         m_iambicKeyer->setOnPaddleEvent([this](bool dit, bool dah) {
             // The radio's break-in setting decides whether key edges produce
@@ -2793,6 +2783,12 @@ void MainWindow::wirePanLifecycle()
         connect(pan, &PanadapterModel::scopeModeIndexChanged,
                 applet->spectrumWidget()->overlayMenu(),
                 &SpectrumOverlayMenu::setScopeModeIndex);
+        // Lock view follows whether this pan holds, and its dimmed reason
+        // depends on whether scope modes are offered.
+        connect(pan, &PanadapterModel::viewHoldsChanged,
+                this, [this, panId = pan->panId()] { syncViewLockAvailability(panId); });
+        connect(pan, &PanadapterModel::scopeModeLabelsChanged,
+                this, [this, panId = pan->panId()] { syncViewLockAvailability(panId); });
         connect(pan, &PanadapterModel::zoomPlacementChanged,
                 this, [this] { refreshPanZoomControls(); });
         connect(pan, &PanadapterModel::bandwidthLimitsChanged,
@@ -2870,7 +2866,7 @@ void MainWindow::wirePanLifecycle()
                         .value("PanadapterLayout", "1").toString();
                     const QString layoutId = panCountForLayoutId(saved) == panCount
                         ? saved
-                        : defaultPanLayoutForCount(panCount);
+                        : PanLayoutShrinkPolicy::defaultLayoutForCount(panCount);
                     const QString floatingPanIds = AppSettings::instance()
                         .value(kFloatingPanIdsKey, "").toString();
                     m_panStack->rearrangeLayout(layoutId);
@@ -2929,6 +2925,10 @@ void MainWindow::wirePanLifecycle()
                 reattachSliceVisualsToPanadapter(slice);
             }
         }
+        // A reclaimed pan skips wirePanadapter, so apply a lock toggled while
+        // disconnected (or this radio's saved one) here.
+        syncViewLockAvailability(pan->panId());
+        restoreViewLockForPan(pan->panId());
     });
     // Re-push xpixels/ypixels when the radio requests it (profile change, reconnect, etc.)
     connect(&m_radioModel, &RadioModel::panDimensionsNeeded,
@@ -3030,7 +3030,7 @@ void MainWindow::wirePanLifecycle()
         // to avoid leaving empty nested splitter cells behind.
         int remaining = m_panStack->count();
         if (remaining > 1) {
-            m_panStack->rearrangeLayout(defaultPanLayoutForCount(remaining));
+            m_panStack->rearrangeLayout(PanLayoutShrinkPolicy::defaultLayoutForCount(remaining));
         }
     });
 
@@ -3170,6 +3170,13 @@ void MainWindow::wireCatPorts()
         if (m_titleBar) m_titleBar->setMasterVolume(pct);
         applyMasterVolume(pct);
     });
+
+    // A TCI RX-antenna set releases a KiwiSDR virtual antenna first, as the
+    // RX applet, VFO and overlay menus do (flexRxAntennaSelected). Direct:
+    // the clear must run before the set. Only when something is held: a peer
+    // may send many sets, and the clear logs and resyncs the UI every time.
+    connect(tciServer(), &TciServer::rxAntennaSetByTci,
+            this, &MainWindow::clearKiwiSdrVirtualAntennaIfHeld, Qt::DirectConnection);
 
     // Wire slice state changes -> TCI broadcasts. TCI receivers are contiguous
     // indexes within our owned slice list; Flex slice ids can be non-zero when
@@ -3494,6 +3501,8 @@ bool MainWindow::startAutomationBridge(const QString& sockName)
     // Provably null here: the early return above covers every live server,
     // listening or still waiting for its token.
     m_automation = std::make_unique<AutomationServer>();
+    connect(m_automation.get(), &AutomationServer::agentActivityChanged,
+            this, &MainWindow::agentActivityChanged);
 
     // dumpTree reports the status-bar message (#4864) by reading a generic
     // dynamic property — core/ must not know the QStatusBar type
@@ -3527,13 +3536,14 @@ bool MainWindow::startAutomationBridge(const QString& sockName)
             return automationModemCommand(verb, action, value, controller, input);
         });
     m_automation->setShortcutAutomationHandler(
-        [this](const QString& id, bool allowTx, const std::shared_ptr<TxController>& controller) {
-            return fireShortcutAction(id, allowTx, controller);
+        [this](const QString& id, bool allowTx, bool txCeilingArmed,
+               const std::shared_ptr<TxController>& controller) {
+            return fireShortcutAction(id, allowTx, txCeilingArmed, controller);
         });
     m_automation->setKeyEventAutomationHandler(
-        [this](const QString& spec, bool press, bool allowTx,
+        [this](const QString& spec, bool press, bool allowTx, bool txCeilingArmed,
                const std::shared_ptr<TxController>& controller) {
-            return injectKeyEventForAutomation(spec, press, allowTx, controller);
+            return injectKeyEventForAutomation(spec, press, allowTx, txCeilingArmed, controller);
         });
     m_automation->setSliceCenterLockHandler(
         [this](int sliceId, bool enabled) { return automationSetCenterLock(sliceId, enabled); });
@@ -3555,6 +3565,8 @@ bool MainWindow::startAutomationBridge(const QString& sockName)
         [this]() { return automationKiwiSdrSnapshot(); });
     m_automation->setTxTimerSnapshotHandler(
         [this]() { return automationTxTimerSnapshot(); });
+    m_automation->setSerialSnapshotHandler(
+        [this]() { return automationSerialSnapshot(); });
     m_automation->setTitleBarSnapshotHandler(
         [this]() { return automationTitleBarSnapshot(); });
     m_automation->setTitleBarActionHandler(
@@ -3851,15 +3863,16 @@ void MainWindow::applyTxAudioCapabilities(bool connected, const RadioCapabilitie
 // call this so a refusal reads like a drop. The latch is shared with the
 // commandDropped path: a gate refusal consumes the notice for a later real
 // drop in the same session too.
-void MainWindow::showUnsupportedControlNotice()
+void MainWindow::showUnsupportedControlNotice(const QString& message)
 {
     if (m_commandDroppedNoticeShown)
         return;
     m_commandDroppedNoticeShown = true;
-    statusBar()->showMessage(
-        tr("This radio doesn't support that control — nothing was sent to "
-           "the radio. Further unsupported controls are logged."),
-        8000);
+    const QString notice = message.isEmpty()
+        ? tr("This radio doesn't support that control — nothing was sent to "
+             "the radio. Further unsupported controls are logged.")
+        : message;
+    statusBar()->showMessage(notice, 8000);
 }
 
 

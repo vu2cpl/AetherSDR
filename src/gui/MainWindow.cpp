@@ -15,6 +15,7 @@
 
 #include "MainWindowHelpers.h"
 #include "StatusBarLayout.h"
+#include "AgentControlBadge.h"
 #include "MixerControlAvailability.h"
 #include "WindowGeometryRestore.h"
 
@@ -53,6 +54,7 @@
 #include "gui/MiniPanScope.h"
 #include "gui/MiniPanReslice.h"
 #include "PanLayoutDialog.h"
+#include "PanLayoutShrinkPolicy.h"
 #include "core/CwRecordGate.h"        // micTapOwnsRecorder — carried explicitly (AGENTS.md, #3532)
 #include "core/RadioMessageTypes.h"   // MessageSeverity for onRadioMessage
 #include "core/LogManager.h"
@@ -157,12 +159,14 @@
 #include "SupportDialog.h"
 #include "SliceTroubleshootingDialog.h"
 #include "ShortcutDialog.h"
+#include "ShortcutTooltips.h"
 #include "MultiFlexDialog.h"
 #include "Nr2WisdomDialog.h"
 #include "HelpDialog.h"
 #include "ThemeEditorDialog.h"
 #include "WhatsNewDialog.h"
 #include "models/SliceModel.h"
+#include "models/DiversityPairPolicy.h"
 #include "models/MeterModel.h"
 #include "models/BandDefs.h"
 #include "models/BandPlanManager.h"
@@ -547,7 +551,7 @@ bool sameAudioDeviceSelection(const QAudioDevice& lhs, const QAudioDevice& rhs)
 
 // panCountForLayoutId moved to MainWindowHelpers (#3351 Phase 1c).
 
-// defaultPanLayoutForCount moved to MainWindow_Session.cpp (#3351 Phase 2c).
+// defaultPanLayoutForCount moved to PanLayoutShrinkPolicy::defaultLayoutForCount.
 
 
 // xvtrPolicyBandsFrom / xvtrListSummary / xvtrForBandSummary moved to
@@ -568,19 +572,19 @@ bool sameAudioDeviceSelection(const QAudioDevice& lhs, const QAudioDevice& rhs)
 bool MainWindow::isSameDiversityReceivePair(const SliceModel* slice,
                                             const SliceModel* other)
 {
-    if (!slice || !other || slice == other
-        || !slice->diversity() || !other->diversity()) {
+    if (!slice || !other || slice == other)
         return false;
-    }
-
-    const bool parentChildPair =
-        (slice->isDiversityParent() && other->isDiversityChild())
-        || (slice->isDiversityChild() && other->isDiversityParent());
-    if (parentChildPair) {
-        return true;
-    }
-
-    return !slice->panId().isEmpty() && slice->panId() == other->panId();
+    auto view = [](const SliceModel* s) {
+        DiversityPairPolicy::SliceView v;
+        v.sliceId = s->sliceId();
+        v.diversity = s->diversity();
+        v.parent = s->isDiversityParent();
+        v.child = s->isDiversityChild();
+        v.diversityIndex = s->diversityIndex();
+        v.panId = s->panId();
+        return v;
+    };
+    return DiversityPairPolicy::isSamePair(view(slice), view(other));
 }
 
 // ─── Shortcut guard (file-scope for use as std::function<bool()>) ───────────
@@ -1262,6 +1266,8 @@ MainWindow::MainWindow(QWidget* parent)
             this, updateAetherDspPolicy);
     connect(m_audio, &AudioEngine::nvAfxEnabledChanged,
             this, updateAetherDspPolicy);
+    connect(m_audio, &AudioEngine::nnrEnabledChanged,
+            this, updateAetherDspPolicy);
     // Start the CW-sidetone record pump on the audio thread (#2539): queued so
     // its QTimer is created + started on m_audio's thread after the move.
     QMetaObject::invokeMethod(m_audio, [ae = m_audio]() { ae->startCwRecordPump(); },
@@ -1462,6 +1468,7 @@ MainWindow::MainWindow(QWidget* parent)
     buildMenuBar();
     buildUI();
     loadCenterLockSettings();
+    loadViewLockSettings();
     registerShortcutActions();
 
     m_swrSweepTimer.setTimerType(Qt::PreciseTimer);
@@ -2698,8 +2705,18 @@ MainWindow::~MainWindow()
     // a focused child and re-emits focusChanged. QObject's context auto-disconnect
     // only fires in ~QObject, which is later still. Sever it here (#4857).
     QObject::disconnect(qApp, &QApplication::focusChanged, this, nullptr);
+    // It holds m_controlActions and its lookup reads m_shortcutManager, both
+    // value members gone before deleteChildren() could send it an event.
+    delete m_shortcutTooltips;
+    m_shortcutTooltips = nullptr;
 
     preparePanadapterUiForShutdown();
+
+    // ~AutomationServer clears a held agent claim, and the status-row slot reads
+    // members that are gone by the time m_automation is destroyed.
+    if (m_automation)
+        QObject::disconnect(m_automation.get(), &AutomationServer::agentActivityChanged,
+                            this, &MainWindow::agentActivityChanged);
 
     // KiwiSDR profile clients are QObject children, but their disconnect path emits
     // state changes that are wired back into MainWindow and AudioEngine. Tear
@@ -2747,6 +2764,15 @@ MainWindow::~MainWindow()
         ShutdownTrace trace("ax25.dialog.destroy");
         delete m_ax25HfPacketDecodeDialog.data();
         m_ax25HfPacketDecodeDialog = nullptr;
+    }
+
+    // ~AgcCalibrationDialog stops a running sweep, and onFinished() rewires
+    // the audio source through raw TciServer and AudioEngine pointers. Both
+    // are freed below, before deleteChildren() would reach the dialog.
+    if (m_agcCalibrationDialog) {
+        ShutdownTrace trace("agc_calibration.dialog.destroy");
+        delete m_agcCalibrationDialog.data();
+        m_agcCalibrationDialog = nullptr;
     }
 
 #ifdef HAVE_WEBSOCKETS
@@ -3318,6 +3344,8 @@ AetherRxDialog* MainWindow::ensureAetherRxDialog()
         // the same handler the docked applet and the floating editor use.
         // The AetherNR checkbox restoring NR2: same FFTW-wisdom prep the
         // method buttons inside the page already route through (#2275).
+        connect(m_rxDialog, &AetherRxDialog::dspMethodUserToggled,
+                this, [this]() { m_aetherDspModePolicy.noteUserOverride(); });
         connect(m_rxDialog, &AetherRxDialog::nr2EnableWithWisdomRequested,
                 this, &MainWindow::enableNr2WithWisdom);
         connect(m_rxDialog, &AetherRxDialog::cutoffsDragRequested,
@@ -3638,7 +3666,8 @@ RadioSetupDialog* MainWindow::openRadioSetupPage(const QString& page)
                                     &m_tgxlConn, &m_pgxlConn, &m_antennaGenius,
                                     m_kiwiSdrManager, &m_acomConn, &m_speConn,
                                     &m_vkampConn, &m_lpMeterConn, &m_kpa1500Conn, &m_kpa500Conn,
-                                    this, &m_kat500Model, &m_kxpa100Model, &m_rfkitConn);
+                                    this, &m_kat500Model, &m_kxpa100Model, &m_rfkitConn,
+                                    &m_trioModel);
     });
     if (wasFresh && m_radioSetupDialog)
         wireRadioSetupDialogSignals(m_radioSetupDialog, prevComp);
@@ -3705,7 +3734,7 @@ void MainWindow::wireRadioSetupDialogSignals(RadioSetupDialog* dlg, const QStrin
     });
     connect(dlg, &RadioSetupDialog::serialSettingsChanged, this, [this]() {
 #ifdef HAVE_SERIALPORT
-        QMetaObject::invokeMethod(m_serialPort, [this] { m_serialPort->loadSettings(); });
+        queueSerialPortSettings();
         auto& fcs = AppSettings::instance();
         const bool fcOpen = fcs.value("FlexControlOpen", "False").toString() == "True";
         const QString fcPort = fcs.value("FlexControlPort").toString();
@@ -3753,6 +3782,8 @@ void MainWindow::wireRadioSetupDialogSignals(RadioSetupDialog* dlg, const QStrin
     dlg->setFlexControlConnectionStatus(
         m_flexControlConnected,
         m_flexControlConnected && m_flexControl ? m_flexControl->portName() : QString());
+    dlg->setSerialPortConnectionStatus(m_serialPortOpen, m_serialPortDevice,
+                                       m_serialPortError);
 #endif
     // VK3AMP hardware variant changed in Peripherals settings -- rescale
     // the live forward-power gauge to match (see RadioSetupDialog.h's own
@@ -3772,7 +3803,7 @@ void MainWindow::wireRadioSetupDialogSignals(RadioSetupDialog* dlg, const QStrin
     connect(dlg, &QDialog::finished, this, [this, prevComp]() {
 #ifdef HAVE_SERIALPORT
         // Re-load serial port settings if changed (on worker thread)
-        QMetaObject::invokeMethod(m_serialPort, [this] { m_serialPort->loadSettings(); });
+        queueSerialPortSettings();
         // Re-check FlexControl open/close state
         auto& fcs = AppSettings::instance();
         bool fcOpen = fcs.value("FlexControlOpen", "False").toString() == "True";
@@ -3837,7 +3868,7 @@ void MainWindow::applyWindowsCaptionStyles()
     }
     const LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
     const LONG_PTR desired = style | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
-    // On Windows 10 this frame change is also what routes WM_NCCALCSIZE
+    // On Windows this frame change is also what routes WM_NCCALCSIZE
     // through nativeEvent() before setFramelessWindow() and the startup
     // re-apply measure the client rect; Qt answered it at creation.
     if (style != desired) {
@@ -3912,26 +3943,20 @@ void MainWindow::restoreNativeClientRect(const QString& role)
 
 void MainWindow::applyNonClientBandInsets()
 {
-    // The band is only lost under the expanded client area: with native chrome
-    // the frame is outside the window rect entirely, and on Windows 10
-    // nativeEvent's WM_NCCALCSIZE branch already claims it back.
-    //
-    // Maximized is excluded: Windows pushes the band off-screen, so the client
-    // rect already covers the work area and an inset would leave a dead strip.
     QMargins insets;
-#ifdef Q_OS_WIN
-    if (windowFlags().testFlag(Qt::ExpandedClientAreaHint) && !isFullScreen()
-        && !isMaximized()
-        && !WindowChrome::claimsWholeWindowAsClient(windowFlags(),
-                                                    QOperatingSystemVersion::current())) {
-        if (const HWND hwnd = reinterpret_cast<HWND>(winId())) {
+    if (!isFullScreen()
+        && WindowChrome::reservesClientInsets(windowFlags(), QOperatingSystemVersion::current())) {
+        const HWND hwnd = reinterpret_cast<HWND>(winId());
+        if (isMaximized() && IsZoomed(hwnd)) {
+            insets = WindowChrome::maximizedClientInsets(size(), nativeClientRect().size(),
+                                                         devicePixelRatioF());
+        } else if (!isMaximized() && hwnd) {
             const UINT dpi = GetDpiForWindow(hwnd);
             const int band = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
                            + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
             insets = WindowChrome::nonClientBandInsets(band, devicePixelRatioF());
         }
     }
-#endif
     if (contentsMargins() == insets) {
         // The margins are already right, but the grip may not be: showing it
         // from setFramelessWindow() changes no size and so sends no
@@ -3941,9 +3966,9 @@ void MainWindow::applyNonClientBandInsets()
     }
     // QMainWindow's layout honours the window's own margins, so this insets
     // the central widget — the title bar included, since it sits in the
-    // central widget's vbox — and the status bar. Only the top is left alone,
-    // for the caption's own row. The title bar's side bands are lost the same
-    // way, and nothing doubles: TitleBar::updateChromeLayout() adds
+    // central widget's vbox — and the status bar. The top is always left
+    // alone, for the caption's own row; maximized, only the right and bottom
+    // are inset. Nothing doubles: TitleBar::updateChromeLayout() adds
     // contentInsets(), which is safeAreaMargins() and 0 on those edges here.
     setContentsMargins(insets);
     // The window's size has not changed, so no resizeEvent re-places the grip,
@@ -4022,9 +4047,9 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
         const QPoint point(GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam));
         const QRect rect(window.left, window.top,
                          window.right - window.left, window.bottom - window.top);
-        // The client area's top-left in screen pixels. GetWindowRect includes
-        // the invisible DWM resize border and Qt's geometry does not, so the
-        // caption gate anchors here instead — see logicalScreenPoint().
+        // The client area's top-left in screen pixels. Maximized, the client
+        // is inset from GetWindowRect and Qt's geometry follows the client, so
+        // the caption gate anchors here instead — see logicalScreenPoint().
         POINT clientOrigin{0, 0};
         ClientToScreen(msg->hwnd, &clientOrigin);
         // The bar's height is in logical pixels and WM_NCHITTEST is physical.
@@ -4041,11 +4066,11 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
             WindowChrome::expandedFrameHit(point, rect, borderX, borderY, captionHeight));
         return true;
     }
-    // The whole window is client area, inset only while maximized so nothing
+    // Claim the resize band so Windows cannot paint a light strip between
+    // the DWM border and the client. Inset only while maximized so nothing
     // sits past the screen edge; the WM_NCHITTEST above keeps the edges resizable.
     if (msg && result && msg->message == WM_NCCALCSIZE && msg->wParam
-        && WindowChrome::claimsWholeWindowAsClient(windowFlags(),
-                                                   QOperatingSystemVersion::current())) {
+        && WindowChrome::claimsWholeWindowAsClient(windowFlags())) {
         if (IsZoomed(msg->hwnd) && !isFullScreen()) {
             const UINT dpi = GetDpiForWindow(msg->hwnd);
             const int padded = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
@@ -4197,6 +4222,13 @@ void MainWindow::reapplyStartupGeometryAfterShow()
 void MainWindow::resizeEvent(QResizeEvent* event)
 {
     QMainWindow::resizeEvent(event);
+#ifdef Q_OS_WIN
+    // A maximize can deliver the widget size after the window-state event.
+    if (isMaximized() && event->oldSize() != event->size()) {
+        applyNonClientBandInsets();
+        return;
+    }
+#endif
     positionSizeGrip();
 }
 
@@ -4206,7 +4238,8 @@ void MainWindow::positionSizeGrip()
     // overlaying the status bar.  Direct child of MainWindow so the
     // grip's native dotted-texture paint isn't suppressed by the
     // status-bar stylesheet.  Inside the contents margins, which hold the
-    // Windows 11 non-client band (applyNonClientBandInsets()) and are 0
+    // Windows 11 resize band while restored and Qt's excess over the native
+    // client while maximized (applyNonClientBandInsets()), and are 0
     // everywhere else.
     if (m_sizeGrip) {
         m_sizeGrip->move(WindowChrome::sizeGripOrigin(size(), m_sizeGrip->width(),
@@ -4226,8 +4259,7 @@ void MainWindow::changeEvent(QEvent* event)
     QMainWindow::changeEvent(event);
 
 #ifdef Q_OS_WIN
-    // The inset applies only while restored, so maximizing and restoring have
-    // to re-run it. A DPI change arrives at event(), not here.
+    // Restored and maximized windows reserve different margins.
     if (event && event->type() == QEvent::WindowStateChange) {
         applyNonClientBandInsets();
     }
@@ -4327,6 +4359,9 @@ void MainWindow::closeEvent(QCloseEvent* event)
     // any request still in flight while the event loop is live, rather than
     // leaving that to member destruction.
     m_rfkitConn.disconnect();
+    // The Trio serves one session; close it with a close frame while the
+    // event loop is live, so its own web page can take it at once.
+    m_trioModel.disconnect();
     // The LP-100A is likewise independent of the radio lifecycle and may be
     // connected through a shared ser2net proxy. Close it explicitly while
     // the event loop is still live instead of relying on member destruction.
@@ -4665,6 +4700,13 @@ void MainWindow::cancelTransmitFromIndicator()
 
     m_pttHoldActive = false;
     m_cwStraightKeyActive = false;
+    // The reset swallows the paddles' own releases, so it releases them.
+    if (m_cwPaddleInputHeld) {
+        m_radioModel.setProducerCwPaddleHeld(m_cwPaddleInput, false);
+    }
+    if (m_serialCwPaddleHeld) {
+        m_radioModel.setProducerCwPaddleHeld(m_serialCwPaddleInput, false);
+    }
     m_cwLeftPaddleActive = false;
     m_cwRightPaddleActive = false;
     m_cwPaddleInputHeld = false;
@@ -4787,6 +4829,9 @@ void MainWindow::captureLocalCwPaddleInput(bool held)
         }
         m_cwPaddleInput = m_cwPaddleController->capture(TxController::Activity::CwKey).request();
     }
+    if (held != m_cwPaddleInputHeld) {
+        m_radioModel.setProducerCwPaddleHeld(m_cwPaddleInput, held);
+    }
     m_cwPaddleInputHeld = held;
 }
 
@@ -4833,7 +4878,11 @@ void MainWindow::showAgcCalibrationDialog(int sliceId)
     // A canon dialog, so not showOrRaisePersistent(): that applies View →
     // Frameless Window, which a CanonWindow does not follow.
     if (!m_agcCalibrationDialog) {
-        auto* dlg = new AgcCalibrationDialog(&m_radioModel, m_audio, floorFn, this);
+#ifdef HAVE_WEBSOCKETS
+        auto* dlg = new AgcCalibrationDialog(&m_radioModel, m_audio, tciServer(), floorFn, this);
+#else
+        auto* dlg = new AgcCalibrationDialog(&m_radioModel, m_audio, nullptr, floorFn, this);
+#endif
         dlg->setAttribute(Qt::WA_DeleteOnClose);
         m_agcCalibrationDialog = dlg;
     }
@@ -5682,7 +5731,7 @@ void MainWindow::buildUI()
     auto* splitter = m_splitter;
 
     // Connection panel — a modeless CanonWindow dialog, always frameless.
-    m_connPanel = new ConnectionPanel(this);
+    m_connPanel = new ConnectionPanel(this, ConnectionPanel::RemoteDiscovery::Enabled);
     // Sizing belongs to the panel now. It sets these same two values in its own
     // constructor and then adjusts them per screen in fitToScreen(), which
     // every show path here runs first — a hardcoded pair at this level went
@@ -5763,6 +5812,7 @@ void MainWindow::buildUI()
         const RadioCapabilities caps = m_radioModel.backendCapabilities();
         applet->spectrumWidget()->setPanEdgeTaperEnabled(
             connected && caps.hasDdcPanEdgeRolloff);
+        syncViewLockAvailability(panId);
         applet->spectrumWidget()->setClientFftSmoothingEnabled(
             AetherSDR::clientFftSmoothingEnabled(
                 connected, caps.backendPanAveraging.has_value()));
@@ -6086,27 +6136,15 @@ void MainWindow::buildUI()
         return sep;
     };
 
-    // Automation indicator chip — visible ONLY when the agent automation bridge
-    // is active (AETHER_AUTOMATION). Uses the canonical AppSettings automation
-    // agent name so the chip and tooltip match the identity announced to the
-    // radio. Legacy environment names are resolved by AppSettings. (#3646)
-    // Kept deliberately separate from the station-nickname label so it never
-    // fights radio status updates.
-    if (qEnvironmentVariableIsSet("AETHER_AUTOMATION")) {
-        const QString agent = AppSettings::instance().automationAgentName();
-        m_automationChip = new QLabel(QStringLiteral("\U0001F916 ") + agent);
-        m_automationChip->setObjectName(QStringLiteral("automationChip"));
-        m_automationChip->setAccessibleName(
-            QStringLiteral("Agent automation bridge active: %1").arg(agent));
-        m_automationChip->setStyleSheet(
-            "QLabel { color: #0b0e12; background: #f0a000; font-weight: bold;"
-            " font-size: 18px; border-radius: 4px; padding: 2px 10px; }");
-        m_automationChip->setToolTip(
-            QStringLiteral("Agent automation bridge active — other MultiFlex stations see this client as \"%1\"")
-                .arg(agent));
-        hbox->addWidget(m_automationChip);
-        addSep();
-    }
+    auto* orbit = new AgentControlBadge(m_statusBarContainer);
+    hbox->addWidget(orbit);
+    connect(this, &MainWindow::agentActivityChanged, orbit,
+            [this, orbit](const QString& activity, const QString& agent) {
+                const bool wasHidden = orbit->isHidden();
+                orbit->showActivity(activity, agent);
+                if (wasHidden != orbit->isHidden())
+                    updateStatusBarMinimumWidth();
+            });
 
     // Hidden connection state label (used by connect/disconnect logic)
     m_connStatusLabel = new QLabel("", this);
@@ -6626,6 +6664,37 @@ void MainWindow::buildUI()
     }
     hbox->addWidget(m_pgxlContainer);
 
+    // KPA500 main-window indicator — RFC #7092.
+    // Passive widget (no click / no aetherStateCycle): show/hide on detectedChanged only.
+    m_kpa500Separator = addSep();
+    m_kpa500Separator->setVisible(false);
+
+    m_kpa500Container = new QWidget;
+    m_kpa500Container->setObjectName(QStringLiteral("kpa500Indicator"));
+    m_kpa500Container->setToolTip("Elecraft KPA500");
+    m_kpa500Container->setAccessibleName("KPA500: Unknown");
+    m_kpa500Container->setVisible(false);
+    {
+        auto* vbox = new QVBoxLayout(m_kpa500Container);
+        vbox->setContentsMargins(0, 0, 0, 4);
+        vbox->setSpacing(0);
+        vbox->setAlignment(Qt::AlignVCenter);
+        m_kpa500Indicator = new QLabel("KPA");
+        m_kpa500Indicator->setAlignment(Qt::AlignCenter);
+        m_kpa500StateLabel = new QLabel(QStringLiteral("–"));
+        m_kpa500StateLabel->setAlignment(Qt::AlignCenter);
+        {
+            QFont f = m_kpa500StateLabel->font();
+            f.setPixelSize(11);
+            const int minW = QFontMetrics(f).horizontalAdvance("STANDBY") + 16;
+            m_kpa500StateLabel->setMinimumWidth(minW);
+            m_kpa500Container->setMinimumWidth(minW);
+        }
+        vbox->addWidget(m_kpa500Indicator);
+        vbox->addWidget(m_kpa500StateLabel);
+    }
+    hbox->addWidget(m_kpa500Container);
+
     addSep();
 
     m_txIndicator = new QLabel("TX");
@@ -6839,6 +6908,8 @@ void MainWindow::onConnectionStateChanged(bool connected)
 
     m_connPanel->setConnected(connected);
     updateExperimentalRadioSupport(connected);
+    // The link flag is per radio: reread it for the session's radio on each edge.
+    reloadLinkPanDisplayRates();
 
     // Band/segment zoom reads the backend's declared control contract. Native
     // span zoom also waits for radio-reported pan limits before enabling.
@@ -7884,7 +7955,12 @@ bool MainWindow::activateMemorySpot(int memoryIndex, const QString& preferredPan
     if (hasMemoryFrequency) {
         const QString memoryBand = BandSettings::bandForFrequency(memoryFreqMhz);
         const QString currentBand = BandSettings::bandForFrequency(slice->frequency());
-        if (memoryBand != currentBand) {
+        if (memoryBand != currentBand && lockedViewShows(slicePanId, memoryFreqMhz)) {
+            // A locked view already showing the memory tunes in place: a band
+            // stack recall would move the view to that band's saved center.
+            clearSwrSweepForBandChange(-1, slicePanId, memoryBand);
+            m_bandSettings.setCurrentBand(memoryBand);
+        } else if (memoryBand != currentBand) {
             const auto xvtrs = xvtrPolicyBandsFrom(m_radioModel.xvtrList());
             const auto stackKeyResult =
                 XvtrPolicy::resolveBandStackKey(memoryBand, xvtrs, m_radioModel.capabilities());
@@ -8122,6 +8198,10 @@ void MainWindow::applyCapabilitiesToUi(bool connected, const RadioCapabilities& 
                 .value_or(RadioCapabilities::SpeechProcessorControl{});
         m_appletPanel->phoneCwApplet()->setSpeechProcessorPresentation(
             proc.label, proc.levelMaximum);
+        if (m_shortcutTooltips) {
+            // The rewritten description sends no event: name PROC's key again.
+            m_shortcutTooltips->annotate(m_appletPanel->phoneCwApplet());
+        }
         if (auto* band = m_appletPanel->bandApplet()) {
             band->setRadioCapabilities(m_radioModel.capabilities());
             applyTuningRangeToBandApplet();
@@ -8529,6 +8609,14 @@ void MainWindow::applyCapabilitiesToUi(bool connected, const RadioCapabilities& 
 
 }
 
+bool MainWindow::panWnbSupported() const
+{
+    if (!m_radioModel.isConnected()) { return true; }
+    const auto controls = m_radioModel.backendCapabilities().panDisplayControl;
+    return controls && controls->supports(PanDisplayField::Wnb)
+        && controls->supports(PanDisplayField::WnbLevel);
+}
+
 // Takes the WIDGET, not just its menu, because the waterfall auto-black gate has
 // to reach both and they must never disagree about whether HW exists — the menu
 // decides what the button shows, the widget decides what actually renders.
@@ -8540,7 +8628,7 @@ void MainWindow::applyRadioSideDspToPanDisplay(SpectrumWidget* sw) const
     sw->setPanGeometryConfirmationRequired(m_radioModel.confirmsReceiveControls());
     auto* menu = sw->overlayMenu();
     if (menu) {
-        menu->setRadioSideDspAvailable(m_radioModel.hasRadioSideDsp());
+        menu->setWnbAvailability(m_radioModel.hasRadioSideDsp(), panWnbSupported());
         // The Black Level button's HW position, which is a radio-side display
         // computation rather than radio-side audio DSP — so it needs its own
         // capability, not a ride on hasRadioSideDsp. (#4606)
@@ -8760,8 +8848,10 @@ MainWindow::BandStackPreselectResult MainWindow::preselectBandStackForTune(
     // Everything below is Flex band-stack machinery — it ends in
     // `display pan set <pan> band=<key>`, a command plane an Icom or an HL2
     // does not have. The band was admissible, so let the ordinary tune-and-
-    // recenter path carry it (#5041).
-    if (admissibility.bandStackKey.isEmpty()) {
+    // recenter path carry it (#5041). A locked view already showing the
+    // target takes the same path: a stack recall would move the view.
+    if (admissibility.bandStackKey.isEmpty()
+        || lockedViewShows(slice->panId(), mhz)) {
         // But the band DID change, and the two things that follow from that on
         // a radio with no stack are the same two the band buttons already do
         // (MainWindow_Wiring.cpp). Dropping them here would have let a finished
@@ -8841,9 +8931,13 @@ void MainWindow::applyTuneRequest(SliceModel* slice, double mhz,
     if (m_radioModel.confirmsReceiveControls()) {
         if (m_radioModel.slice(slice->sliceId()) != slice) { return; }
         IRadioBackend::ReceiveTuneView view = IRadioBackend::ReceiveTuneView::Preserve;
-        if (intent == TuneIntent::CommandedTargetCenter || centerLockActiveForSlice(slice)) {
+        // A locked view that may not move stays on Preserve.
+        const bool viewMayMove = viewLockAllowsRecenter(slice, mhz, intent);
+        if (viewMayMove
+            && (intent == TuneIntent::CommandedTargetCenter || centerLockActiveForSlice(slice))) {
             view = IRadioBackend::ReceiveTuneView::Center;
-        } else if (intent != TuneIntent::IncrementalTune || panFollowEnabled()) {
+        } else if (viewMayMove
+                   && (intent != TuneIntent::IncrementalTune || panFollowEnabled())) {
             view = IRadioBackend::ReceiveTuneView::Reveal;
         }
         // Receiver and display intent are admitted together. A refusal leaves
@@ -9651,6 +9745,9 @@ void MainWindow::routeCwDecoderOutput()
         // decoder target. Hide it before dropping ownership so a later refresh
         // cannot leave an orphaned CW dock on the old pan (#4409).
         m_cwDecoderApplet->setCwPanelVisible(false);
+        // Saved now, so the target below reads it rather than the value
+        // before the debounced save.
+        m_cwDecoderApplet->flushCwSens();
 #ifdef HAVE_CW_RX_BACKENDS
         disconnect(m_cwDecoderApplet, &PanadapterApplet::cwEngineChanged,
                    this, &MainWindow::selectCwRxBackend);
@@ -9698,9 +9795,11 @@ void MainWindow::routeCwDecoderOutput()
 
     // Connect to new applet
     if (m_cwDecoderApplet) {
-        // Each pan builds its own range sliders; the decoder's ranges are one
-        // shared setting, so the target shows the saved ones before they are pushed.
+        // Each pan builds its own range sliders and Sens slider; the decoder's
+        // ranges and Sens are saved settings, so the target shows the saved
+        // ones before they are pushed or used.
         m_cwDecoderApplet->restoreCwRanges();
+        m_cwDecoderApplet->restoreCwSens();
         connect(&m_cwDecoder, &CwRxModel::textDecoded,
                 m_cwDecoderApplet, &PanadapterApplet::appendCwText);
         // TX-side decoded text routes to a separate slot so the panel
@@ -11269,9 +11368,9 @@ void MainWindow::showMnrSettings()
     }
 }
 
-void MainWindow::applyPanLayout(const QString& layoutId)
+QString MainWindow::applyPanLayout(const QString& layoutId, const QString& previousLayout)
 {
-    if (!m_radioModel.isConnected()) return;
+    if (!m_radioModel.isConnected()) return previousLayout;
     ++m_panLayoutRequestGeneration;
 
     const int needed = panCountForLayoutId(layoutId);
@@ -11298,32 +11397,42 @@ void MainWindow::applyPanLayout(const QString& layoutId)
                 removalCandidates.append(applet->panId());
             }
         }
-        int toRemove = existing - needed;
-        for (int i = removalCandidates.size() - 1; i >= 0 && toRemove > 0; --i) {
-            const QString panId = removalCandidates.at(i);
-            if (panId == PanSliceTitle::kPlaceholderPanId) continue;
-            qDebug() << "applyPanLayout: closing pan" << panId;
-            // Route through removePanadapter so a layout-shrink tears down the
-            // waterfall too ("display pan remove" + "display panafall remove"),
-            // not just the panadapter stream. (#3843)
-            m_radioModel.removePanadapter(panId);
-            // Radio will send "removed" status → panadapterRemoved signal
-            // → PanadapterStack::removePanadapter()
-            --toRemove;
+        // Read before the closes: a native close destroys the widget.
+        QHash<QString, int> panIndexById;
+        for (const QString& panId : removalCandidates) {
+            if (const SpectrumWidget* sw = m_panStack->spectrum(panId)) {
+                panIndexById.insert(panId, sw->panIndex());
+            }
+        }
+        // removePanadapter also tears down the waterfall (#3843); the removal
+        // itself arrives later through panadapterRemoved.
+        const PanLayoutShrinkPolicy::Outcome outcome = PanLayoutShrinkPolicy::closeFromEnd(
+            removalCandidates, existing, needed, PanSliceTitle::kPlaceholderPanId,
+            [this](const QString& panId) {
+                qDebug() << "applyPanLayout: closing pan" << panId;
+                return m_radioModel.removePanadapter(panId);
+            });
+        // A pan the layout closed for good forgets its Lock view, like its ✕.
+        for (const QString& panId : outcome.closed) {
+            forgetViewLockForClosedPan(panId, panIndexById.value(panId, -1));
+        }
+        const QString reflowId = PanLayoutShrinkPolicy::appliedLayout(layoutId, needed, outcome, previousLayout);
+        if (PanLayoutShrinkPolicy::keepsArrangement(outcome)) {
+            return reflowId;  // the first close was refused; nothing to reflow
         }
 
         // Pan removal and slot rekeying arrive asynchronously. Reflow now and
         // after each settling turn so the final survivors, rather than a pan
         // that is still waiting to disappear, receive the canonical cells.
-        startCanvasPanLayoutSettle(layoutId, needed);
+        startCanvasPanLayoutSettle(reflowId, panCountForLayoutId(reflowId));
 
         // Rearrange remaining pans after a short delay for radio to process
-        QTimer::singleShot(500, this, [this, layoutId]() {
+        QTimer::singleShot(500, this, [this, reflowId]() {
             if (!m_workspaceController || !m_workspaceController->isEnabled()) {
-                m_panStack->rearrangeLayout(layoutId);
+                m_panStack->rearrangeLayout(reflowId);
             }
         });
-        return;
+        return reflowId;
     }
     if (needed == existing) {
         // Same count, just rearrange
@@ -11331,7 +11440,7 @@ void MainWindow::applyPanLayout(const QString& layoutId)
             m_panStack->rearrangeLayout(layoutId);
         }
         startCanvasPanLayoutSettle(layoutId, needed);
-        return;
+        return layoutId;
     }
 
     // Create additional pans to reach the needed count.
@@ -11339,7 +11448,7 @@ void MainWindow::applyPanLayout(const QString& layoutId)
     const int toCreate = needed - existing;
     if (m_panStack->count() + toCreate > m_radioModel.maxPanadapters()) {
         showPanadapterSliceCapacityMessage();
-        return;
+        return previousLayout;
     }
     auto panIds = std::make_shared<QStringList>();
 
@@ -11354,6 +11463,7 @@ void MainWindow::applyPanLayout(const QString& layoutId)
         startCanvasPanLayoutSettle(layoutId, needed);
     }
     createPansSequentially(layoutId, toCreate, panIds, 0);
+    return layoutId;
 }
 
 void MainWindow::startCanvasPanLayoutSettle(const QString& layoutId,

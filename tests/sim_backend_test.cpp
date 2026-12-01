@@ -14,7 +14,9 @@
 #include <QSignalSpy>
 #include <QTimer>
 
+#include <climits>
 #include <cstdio>
+#include <utility>
 
 using AetherSDR::NoiseMixer;
 using AetherSDR::RadioCapabilities;
@@ -26,6 +28,18 @@ using AetherSDR::SliceDelta;
 namespace {
 
 int g_failed = 0;
+
+void connectDemoSession(SimBackend& sim)
+{
+    RadioConnectRequest request;
+    request.serial = SimBackend::demoSerial();
+    request.host = QStringLiteral("127.0.0.1");
+    request.port = 4992;
+    QSignalSpy connected(&sim, &SimBackend::connected);
+    sim.connectRadio(request);
+    if (connected.isEmpty()) { connected.wait(2000); }
+}
+
 
 void report(const char* name, bool ok)
 {
@@ -130,6 +144,29 @@ void testSliceIntentEchoesBack()
 
     sim.setSliceFrequency(1, 14'000'000.0);   // unknown slice id
     report("intent on an unknown slice id is ignored", sliceSpy.count() == 2);
+}
+
+void testRttyPassbandSavedAndRestored()
+{
+    SimBackend sim;
+    sim.connectRadio(RadioConnectRequest{});
+    sim.setSliceFilter(0, 200, 2400);
+    QSignalSpy sliceSpy(&sim, &SimBackend::sliceChanged);
+    auto filterOf = [&](int i) {
+        const auto d = sliceSpy.at(i).at(1).value<SliceDelta>();
+        return std::pair{d.filterLow.value_or(INT_MIN), d.filterHigh.value_or(INT_MIN)};
+    };
+
+    sim.setSliceMode(0, QStringLiteral("RTTY"));
+    report("entering RTTY reports the FLEX-8400 passband",
+           sliceSpy.count() == 1 && filterOf(0) == std::pair{-285, 115});
+    sim.setSliceMode(0, QStringLiteral("RTTY"));
+    report("re-sending RTTY does not report a passband",
+           sliceSpy.count() == 2
+               && !sliceSpy.at(1).at(1).value<SliceDelta>().filterLow.has_value());
+    sim.setSliceMode(0, QStringLiteral("USB"));
+    report("leaving RTTY restores the previous passband",
+           sliceSpy.count() == 3 && filterOf(2) == std::pair{200, 2400});
 }
 
 void testDisconnectAndReconnect()
@@ -264,7 +301,7 @@ void testNoSpectrumForwardedOnceDisconnectedIsAnnounced()
         emit sim.signalSourceForTest()->spectrumFrameReady(0, sim.pcmSession(), oneSpectrumRow());
     }, Qt::DirectConnection);
 
-    emit sim.connection()->disconnected();
+    sim.disconnectRadio();
 
     report("the gate is closed before disconnected() is announced",
            !connectedDuringAnnouncement);
@@ -308,7 +345,7 @@ void testConnectedIsAnnouncedWithTheGateOpen()
         connectedDuringAnnouncement = sim.isConnected();
     }, Qt::DirectConnection);
 
-    emit sim.connection()->connected();
+    connectDemoSession(sim);
 
     report("the gate is open before connected() is announced", connectedDuringAnnouncement);
     sim.disconnectRadio();
@@ -325,7 +362,7 @@ void testPanCreatedInsideConnectedSurvives()
         created = sim.createPanadapter();
     }, Qt::DirectConnection);
 
-    emit sim.connection()->connected();
+    connectDemoSession(sim);
 
     report("a connected() slot can create a pan", created);
     report("the pan a connected() slot created keeps its id",
@@ -340,7 +377,7 @@ void testFirstSpectrumRowAfterWireConnectIsForwarded()
 {
     SimBackend sim;
     QSignalSpy spectrumSpy(&sim, &SimBackend::spectrumFrameReady);
-    emit sim.connection()->connected();
+    connectDemoSession(sim);
 
     QEventLoop loop;
     QTimer poll;
@@ -412,6 +449,7 @@ int main(int argc, char** argv)
     testCapabilitiesAreReceiveOnly();
     testSecondConnectIsIdempotent();
     testSliceIntentEchoesBack();
+    testRttyPassbandSavedAndRestored();
     testDisconnectAndReconnect();
     testKeyingIsAlwaysInert();
     testEmitsAudioWhenConnected();
