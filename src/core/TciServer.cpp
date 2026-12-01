@@ -5821,6 +5821,10 @@ void TciServer::handleCwTextSend(TciClient* client, const TciProtocol::CwTextSen
             qCWarning(lcCat).noquote() << "TCI:" << send.verb << "ignored:" << rejection;
             return;
         }
+        // With nothing keying there is nothing to stop.
+        if (send.replaces && model->cwxActive()) {
+            model->cwxModel().clearBuffer();
+        }
         (void)model->requestProducerCwx(request, send.text);
     }, Qt::QueuedConnection);
 }
