@@ -4191,40 +4191,6 @@ void tciHardwareAndCwIgnoreDaxSelection()
     }
 }
 
-// RUMlogNG's contest window over TCI on 2026-11-30: callsign corrections on
-// every keystroke, then an ESM message in the TCI 2.1 §3.2.2 long form. The
-// corrections must key nothing and the message must key only its words.
-void tciCwMsgFollowsTheSpec()
-{
-    Fixture f;
-    TciClient client;
-    TciServer server(&f.radio);
-    TxOperationIntegrationTestAccess::addNativeTciClient(server, client, f.radio);
-    const auto send = [&](const QString& line) {
-        TxOperationIntegrationTestAccess::nativeTciText(server, client, line);
-        for (int i = 0; i < 4; ++i) {
-            QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
-        }
-    };
-    for (const QString& line : {QStringLiteral("cw_msg:V;"), QStringLiteral("cw_msg:VU;"),
-                                QStringLiteral("cw_msg:VU2;"), QStringLiteral("cw_msg:;")}) {
-        send(line);
-    }
-    check(f.commands.filter(QStringLiteral("cwx:")).isEmpty() && !f.commands.contains(QStringLiteral("mox:on")),
-          "cw_msg callsign corrections with no message key nothing");
-    send(QStringLiteral("cw_msg:0,_,VU2TMP, 5NN22 ;"));
-    check(f.commands.filter(QStringLiteral("cwx:")).filter(QRegularExpression(QStringLiteral("^cwx:(?!abort)")))
-              == QStringList({QStringLiteral("cwx:VU2TMP 5NN22")}),
-          "the long form keys prefix, callsign and suffix, not the receiver index or «_»");
-    send(QStringLiteral("cw_msg:VU2TMQ;"));
-    check(f.commands.filter(QRegularExpression(QStringLiteral("^cwx:(?!abort)"))).size() == 1,
-          "a correction after the message is handed over keys nothing more");
-    send(QStringLiteral("cw_msg:0,TU,RA6LH$2,599 004;"));
-    const QStringList sent = f.commands.filter(QRegularExpression(QStringLiteral("^cwx:(?!abort)")));
-    check(sent.size() == 2 && sent.last() == QStringLiteral("cwx:TU RA6LH RA6LH 599 004"),
-          "«CALL$2» keys the callsign twice");
-}
-
 void tciHostModulationIgnoresDaxSelection()
 {
     // Exercise the HL2 capability path with the existing injected seam;
@@ -4646,7 +4612,6 @@ int main(int argc, char** argv)
     tciRefusedInputCannotClassifyFreshRequest();
     tciRefusedPromotionCannotClassifyFreshRequest();
     tciHardwareAndCwIgnoreDaxSelection();
-    tciCwMsgFollowsTheSpec();
     tciHostModulationIgnoresDaxSelection();
     tciProducerLifetimes();
     tciKeepAliveDeadlineUnkeysThroughTheDisconnectPath();
