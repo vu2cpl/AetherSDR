@@ -4255,9 +4255,8 @@ void tciCwMsgAfterAStopReachesTheFlexWire()
     send(QStringLiteral("cw_macros_stop;"));
     send(QStringLiteral("cw_msg:0,_,VU2TST, 5NN22 ;"));
     const QStringList sends = tcp.filter(QStringLiteral("cwx send"));
-    check(sends.size() == 2 && sends.last().contains(QStringLiteral("VU2TST"))
-              && tcp.filter(QStringLiteral("cwx clear")).size() == 1,
-          "a cw_msg after a stop sends at once and issues no second clear");
+    check(sends.size() == 2 && sends.last().contains(QStringLiteral("VU2TST")),
+          "a cw_msg after a stop is sent once the stop's clear has returned");
     tcp.clear();
     send(QStringLiteral("cw_macros:0,TEST VU2CPL TEST;"));
     send(QStringLiteral("cw_msg:0,TU,RA6LH,599 004;"));
@@ -4282,21 +4281,6 @@ void tciCwMsgAfterAStopReachesTheFlexWire()
     settle();
     check(tcp.filter(QStringLiteral("cwx send")).filter(QStringLiteral("VU2TST")).size() == 1,
           "once the stop is acknowledged the waiting message is sent");
-
-    // A transmit write still in flight (the replacing stop's `cwx clear` on
-    // the radio, 2026-12-01 11:10:52) holds the message until it returns.
-    tcp.clear();
-    send(QStringLiteral("cw_macros:0,CQ TEST;"));
-    {
-        TxCoordinator::Dispatch writing = f.radio.transmitOperation().beginDispatch(TxCoordinator::monotonicMs());
-        check(bool(writing) && f.radio.transmitWritesInFlight(), "a transmit write is in flight");
-        send(QStringLiteral("cw_msg:0,_,VU2WRT,5NN;"));
-        check(tcp.filter(QStringLiteral("VU2WRT")).isEmpty(),
-              "while a write is in flight the message waits");
-    }
-    settle();
-    check(tcp.filter(QStringLiteral("cwx send")).filter(QStringLiteral("VU2WRT")).size() == 1,
-          "once the write returns the waiting message is sent");
 
     // A stop while a message waits cancels it.
     tcp.clear();

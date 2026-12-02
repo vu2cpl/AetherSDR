@@ -1171,29 +1171,27 @@ quint64 g_cwMsgGeneration = 0;
 constexpr int kCwMsgAdmissionRetryMs = 10;
 constexpr int kCwMsgAdmissionAttempts = 200;   // 2 s
 
-// The stop a replacing cw_msg issues closes TX admission until it returns:
-// TxCoordinator::acquire() refuses while a stop is unacknowledged or while
-// its `cwx clear` write is still queued. A send in the same turn is refused
-// and lost (RUMlogNG on a FLEX-6600, 2026-12-01: `cwx clear` and no
-// `cwx send`). Wait for both to clear, briefly, then send. Past the bound,
-// send anyway, so a refusal is logged rather than the message vanishing.
+// The stop a replacing cw_msg issues closes TX admission until the radio
+// returns it (TxCoordinator recovering). A send in the same turn is refused
+// and lost: RUMlogNG on a FLEX-6600, 2026-12-01 10:08:50, sent `cwx clear`
+// and no `cwx send`. Wait for admission to reopen, briefly, then send.
 void sendCwMsgWhenAdmitted(QPointer<RadioModel> model, const QString& text,
                            quint64 generation, int attemptsLeft)
 {
     if (!model || generation != g_cwMsgGeneration) {
         return;
     }
-    const bool blocked = model->transmitRecovering() || model->transmitWritesInFlight();
-    if (blocked && attemptsLeft > 0) {
+    if (model->transmitRecovering()) {
+        if (attemptsLeft <= 0) {
+            qCWarning(lcCat) << "TCI: cw_msg dropped \u2014 the stop before it was not "
+                                "acknowledged within 2 s";
+            return;
+        }
         QTimer::singleShot(kCwMsgAdmissionRetryMs, model.data(),
                            [model, text, generation, attemptsLeft] {
             sendCwMsgWhenAdmitted(model, text, generation, attemptsLeft - 1);
         });
         return;
-    }
-    if (blocked) {
-        qCWarning(lcCat) << "TCI: cw_msg sent after 2 s with the preceding stop "
-                            "still open; it may be refused";
     }
     model->cwxModel().send(text);
 }
@@ -1239,12 +1237,8 @@ QString TciProtocol::cmdCwMsg(const QStringList& args)
         }
         // A new message replaces whatever is keying, macro or message
         // (TCI 2.1 §3.5): stop it, then key this one once the stop is done.
-        // With nothing keying (after a cw_macros_stop, say) there is nothing
-        // to stop, and a needless stop would only hold the send back.
         const quint64 generation = ++g_cwMsgGeneration;
-        if (model->cwxActive()) {
-            model->cwxModel().clearBuffer();
-        }
+        model->cwxModel().clearBuffer();
         sendCwMsgWhenAdmitted(model, text, generation, kCwMsgAdmissionAttempts);
     }, Qt::QueuedConnection);
     return {};
