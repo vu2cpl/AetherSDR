@@ -5899,6 +5899,19 @@ void AudioEngine::processMixedRxAudioData(const QByteArray& pcm,
             for (int i = 0; i < nSamples; ++i) dst[i] = src[i] * gain;
             output = &trimmed;
         }
+        // During TX the main stream is the radio's monitor audio; apply the
+        // operator's monitor level where the radio itself does not.
+        QByteArray monitored;
+        if (source == RxDspSource::Main && !externalSource && bypassRxChainForTx
+            && m_clientMonitorActive.load()) {
+            const float gain = m_clientMonitorGain.load();
+            monitored.resize(output->size());
+            const auto* src = reinterpret_cast<const float*>(output->constData());
+            auto* dst = reinterpret_cast<float*>(monitored.data());
+            const int nSamples = output->size() / static_cast<int>(sizeof(float));
+            for (int i = 0; i < nSamples; ++i) dst[i] = src[i] * gain;
+            output = &monitored;
+        }
         QByteArray panned;
         if (applyOutputPan && sourcePan() != 50) {
             panned = *output;
@@ -9755,12 +9768,19 @@ bool AudioEngine::txRadioHoldsCompression() const
 
 void AudioEngine::setPcMicGain(int level)
 {
-    m_txVoiceProcessor->setMicGain(qBound(0, level, 100) / 100.0f);
+    m_pcMicGainLevel.store(qBound(0, level, 100) / 100.0f);
+    m_txVoiceProcessor->setMicGain(m_pcMicGainLevel.load() * m_pcMicBoost.load());
+}
+
+void AudioEngine::setPcMicBoostDb(int db)
+{
+    m_pcMicBoost.store(std::pow(10.0f, qBound(0, db, kMaxPcMicBoostDb) / 20.0f));
+    m_txVoiceProcessor->setMicGain(m_pcMicGainLevel.load() * m_pcMicBoost.load());
 }
 
 int AudioEngine::pcMicGain() const
 {
-    return qRound(m_txVoiceProcessor->micGain() * 100.0f);
+    return qRound(m_pcMicGainLevel.load() * 100.0f);
 }
 
 void AudioEngine::onTxAudioReady()
@@ -9965,7 +9985,8 @@ void AudioEngine::onTxAudioReady()
     // RADE mode: apply client-side gain + meter, then convert int16 → float32
     if (radeMode) {
         // Apply client-side mic gain (same int16 gain path as SSB below)
-        const float gain = m_txVoiceProcessor->micGain();
+        // The level alone: the PC mic boost is for the SSB voice path only.
+        const float gain = m_pcMicGainLevel.load();
         if (gain < 0.999f) {
             auto* pcm = reinterpret_cast<int16_t*>(data.data());
             int sampleCount = data.size() / static_cast<int>(sizeof(int16_t));

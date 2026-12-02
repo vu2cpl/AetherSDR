@@ -103,7 +103,10 @@ public:
     // in place first, so nothing but the processing thread writes filter
     // state that a running block can be reading.
     void requestRnnoiseReset() noexcept;
-    void setMicGain(float gain) noexcept;
+    // Linear PC mic gain. 0..1 attenuates; above 1 is the operator's PC mic
+    // boost (capped at kMaxMicGain, +24 dB). Applied after the channel strip
+    // and before the final limiter, which is what holds the boosted peaks.
+    static constexpr float kMaxMicGain = 15.8489f;    void setMicGain(float gain) noexcept;
     float micGain() const noexcept;
     void setMeasurementCaptureEnabled(bool enabled) noexcept;
 

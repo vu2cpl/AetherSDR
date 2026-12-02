@@ -1498,6 +1498,12 @@ void MainWindow::wireRadioModel()
     // set its visibility.
     connect(&m_radioModel, &RadioModel::capabilitiesChanged,
             this, &MainWindow::applyCapabilitiesToUi);
+    // Client-side monitor level (networked Icom): follows both the backend's
+    // declaration and the MON button / level slider.
+    connect(&m_radioModel, &RadioModel::capabilitiesChanged,
+            this, &MainWindow::syncClientMonitorLevel);
+    connect(&m_radioModel.transmitModel(), &TransmitModel::micStateChanged,
+            this, &MainWindow::syncClientMonitorLevel);
     connect(&m_radioModel, &RadioModel::capabilitiesChanged,
             this, [this] { refreshPanZoomControls(); });
     connect(&m_radioModel, &RadioModel::capabilitiesChanged,
@@ -1980,6 +1986,16 @@ void MainWindow::wireRadioModel()
     // it per radio, and bindPcMicGain applies it (PcMicGain.h). Uses
     // hostModulatesTxAudio() (`hostModulates && canTransmit`), the canonical
     // form (QsoRecordStartPolicy.h).
+    // PC mic boost: client-side, persisted, independent of mic_selection (the
+    // voice processor it feeds only ever sees local PC mic capture).
+    m_audio->setPcMicBoostDb(AppSettings::instance().value("PcMicBoostDb", 0).toInt());
+    connect(m_appletPanel->phoneCwApplet(), &PhoneCwApplet::micBoostChanged,
+            this, [this](int db) {
+        m_audio->setPcMicBoostDb(db);
+        auto& s = AppSettings::instance();
+        s.setValue("PcMicBoostDb", db);
+        s.save();
+    });
     connect(m_appletPanel->phoneCwApplet(), &PhoneCwApplet::micLevelChanged,
             this, [this](int level) {
         if (hostModulatesTxAudio())
@@ -3871,6 +3887,17 @@ void MainWindow::setAutomationReadOnly(bool readOnly)
     // immediately — no restart needed to arm or lift the gate.
     if (m_automation)
         m_automation->setReadOnly(readOnly);
+}
+
+void MainWindow::syncClientMonitorLevel()
+{
+    if (!m_audio)
+        return;
+    const RadioCapabilities caps = m_radioModel.backendCapabilities();
+    const auto& tx = m_radioModel.transmitModel();
+    const bool active = m_radioModel.isConnected() && caps.txMonitorControl
+        && caps.txMonitorControl->clientAppliesLevel && tx.sbMonitor();
+    m_audio->setClientMonitorLevel(active, tx.monGainSb());
 }
 
 void MainWindow::applyTxAudioCapabilities(bool connected, const RadioCapabilities& caps)
