@@ -14,8 +14,6 @@
 #include "models/SpotModel.h"
 #include "models/DaxIqModel.h"
 
-#include <QTimer>
-#include <QPointer>
 #include <QList>
 #include <QMetaObject>
 #include <algorithm>
@@ -1163,40 +1161,6 @@ QString TciProtocol::cmdCwMacrosSpeed(const QStringList& args, bool /*isSet*/)
     return {};
 }
 
-namespace {
-// Bumped by every cw_msg long form and by cw_macros_stop, so a message still
-// waiting below is dropped when a newer message or a stop overtakes it.
-// GUI thread only, where TciServer and RadioModel live.
-quint64 g_cwMsgGeneration = 0;
-constexpr int kCwMsgAdmissionRetryMs = 10;
-constexpr int kCwMsgAdmissionAttempts = 200;   // 2 s
-
-// The stop a replacing cw_msg issues closes TX admission until the radio
-// returns it (TxCoordinator recovering). A send in the same turn is refused
-// and lost: RUMlogNG on a FLEX-6600, 2026-12-01 10:08:50, sent `cwx clear`
-// and no `cwx send`. Wait for admission to reopen, briefly, then send.
-void sendCwMsgWhenAdmitted(QPointer<RadioModel> model, const QString& text,
-                           quint64 generation, int attemptsLeft)
-{
-    if (!model || generation != g_cwMsgGeneration) {
-        return;
-    }
-    if (model->transmitRecovering()) {
-        if (attemptsLeft <= 0) {
-            qCWarning(lcCat) << "TCI: cw_msg dropped \u2014 the stop before it was not "
-                                "acknowledged within 2 s";
-            return;
-        }
-        QTimer::singleShot(kCwMsgAdmissionRetryMs, model.data(),
-                           [model, text, generation, attemptsLeft] {
-            sendCwMsgWhenAdmitted(model, text, generation, attemptsLeft - 1);
-        });
-        return;
-    }
-    model->cwxModel().send(text);
-}
-} // namespace
-
 QString TciProtocol::cmdCwMsg(const QStringList& args)
 {
     if (!m_model || args.isEmpty()) {
@@ -1236,10 +1200,9 @@ QString TciProtocol::cmdCwMsg(const QStringList& args)
             return;
         }
         // A new message replaces whatever is keying, macro or message
-        // (TCI 2.1 §3.5): stop it, then key this one once the stop is done.
-        const quint64 generation = ++g_cwMsgGeneration;
+        // (TCI 2.1 §3.5): stop it, then key this one at once.
         model->cwxModel().clearBuffer();
-        sendCwMsgWhenAdmitted(model, text, generation, kCwMsgAdmissionAttempts);
+        model->cwxModel().send(text);
     }, Qt::QueuedConnection);
     return {};
 }
@@ -1871,7 +1834,6 @@ QString TciProtocol::cmdCwMacrosStop()
         if (!model->hasRadioSideCwKeyer()) {
             return;
         }
-        ++g_cwMsgGeneration;   // a cw_msg waiting for admission must not follow a stop
         model->cwxModel().clearBuffer();
     }, Qt::QueuedConnection);
     return {};

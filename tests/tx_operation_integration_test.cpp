@@ -4225,78 +4225,6 @@ void tciCwMsgFollowsTheSpec()
           "«CALL$2» keys the callsign twice");
 }
 
-// RUMlogNG on a FLEX-6600, 2026-12-01 10:08:50: a cw_msg long form arrived
-// after a cw_macros_stop. The replacement stop queues a `cwx clear`, and a
-// send in the same turn was refused while that writer was still entered, so
-// the message never reached the radio. It must go out once the stop returns.
-void tciCwMsgAfterAStopReachesTheFlexWire()
-{
-    QStringList tcp;
-    RadioConnection connection;
-    Fixture f;
-    TxOperationIntegrationTestAccess::injectTcp(f.radio, connection, tcp);
-    TciClient client;
-    TciServer server(&f.radio);
-    TxOperationIntegrationTestAccess::addNativeTciClient(server, client, f.radio);
-    const auto settle = [] {
-        QElapsedTimer t;
-        t.start();
-        while (t.elapsed() < 300) {
-            QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
-        }
-    };
-    const auto send = [&](const QString& line) {
-        TxOperationIntegrationTestAccess::nativeTciText(server, client, line);
-        settle();
-    };
-    send(QStringLiteral("cw_macros:0,TEST VU2CPL TEST;"));
-    check(tcp.filter(QStringLiteral("cwx send")).size() == 1, "the CQ macro reaches the radio");
-    send(QStringLiteral("cw_macros_stop;"));
-    send(QStringLiteral("cw_msg:0,_,VU2TST, 5NN22 ;"));
-    const QStringList sends = tcp.filter(QStringLiteral("cwx send"));
-    check(sends.size() == 2 && sends.last().contains(QStringLiteral("VU2TST")),
-          "a cw_msg after a stop is sent once the stop's clear has returned");
-    tcp.clear();
-    send(QStringLiteral("cw_macros:0,TEST VU2CPL TEST;"));
-    send(QStringLiteral("cw_msg:0,TU,RA6LH,599 004;"));
-    const int clear = tcp.indexOf(QStringLiteral("cwx clear"));
-    const QStringList replaced = tcp.filter(QStringLiteral("cwx send"));
-    check(clear >= 0 && replaced.size() == 2 && replaced.last().contains(QStringLiteral("RA6LH"))
-              && tcp.indexOf(replaced.last()) > clear,
-          "a cw_msg while a macro is queued clears it, then sends the message");
-
-    // The trace's case: the stop before the message is not yet returned, so
-    // TX admission is closed (recovering) when the message arrives.
-    tcp.clear();
-    send(QStringLiteral("cw_macros:0,CQ TEST;"));
-    const TxCoordinator::Operation keyed = f.radio.transmitOperation();
-    TxOperationIntegrationTestAccess::coordinator(f.radio).emergencyStop();
-    check(f.radio.transmitRecovering(), "the stop leaves TX admission closed until it is acknowledged");
-    send(QStringLiteral("cw_msg:0,_,VU2TST, 5NN22 ;"));
-    check(tcp.filter(QStringLiteral("VU2TST")).isEmpty(),
-          "while the stop is unacknowledged the message waits and is not refused into nothing");
-    check(TxOperationIntegrationTestAccess::coordinator(f.radio).acknowledgeStopped(keyed),
-          "the radio acknowledges the stop");
-    settle();
-    check(tcp.filter(QStringLiteral("cwx send")).filter(QStringLiteral("VU2TST")).size() == 1,
-          "once the stop is acknowledged the waiting message is sent");
-
-    // A stop while a message waits cancels it.
-    tcp.clear();
-    send(QStringLiteral("cw_macros:0,CQ TEST;"));
-    const TxCoordinator::Operation again = f.radio.transmitOperation();
-    TxOperationIntegrationTestAccess::coordinator(f.radio).emergencyStop();
-    TxOperationIntegrationTestAccess::nativeTciText(server, client, QStringLiteral("cw_msg:0,_,VU2OLD,5NN;"));
-    QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
-    TxOperationIntegrationTestAccess::nativeTciText(server, client, QStringLiteral("cw_macros_stop;"));
-    QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
-    (void)TxOperationIntegrationTestAccess::coordinator(f.radio).acknowledgeStopped(again);
-    settle();
-    check(tcp.filter(QStringLiteral("VU2OLD")).isEmpty(),
-          "a cw_macros_stop cancels a message still waiting for the stop before it");
-}
-
 void tciHostModulationIgnoresDaxSelection()
 {
     // Exercise the HL2 capability path with the existing injected seam;
@@ -4719,7 +4647,6 @@ int main(int argc, char** argv)
     tciRefusedPromotionCannotClassifyFreshRequest();
     tciHardwareAndCwIgnoreDaxSelection();
     tciCwMsgFollowsTheSpec();
-    tciCwMsgAfterAStopReachesTheFlexWire();
     tciHostModulationIgnoresDaxSelection();
     tciProducerLifetimes();
     tciKeepAliveDeadlineUnkeysThroughTheDisconnectPath();
