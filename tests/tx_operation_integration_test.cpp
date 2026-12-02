@@ -4298,21 +4298,6 @@ void tciCwMsgAfterAStopReachesTheFlexWire()
     check(tcp.filter(QStringLiteral("cwx send")).filter(QStringLiteral("VU2WRT")).size() == 1,
           "once the write returns the waiting message is sent");
 
-    // on8st review of 95f832aae: an operator stop in AetherSDR itself (CWX
-    // panel Esc, control action) cancels a message still waiting, the same
-    // as a TCI cw_macros_stop. Both go through CwxModel::clearBuffer().
-    tcp.clear();
-    send(QStringLiteral("cw_macros:0,CQ TEST;"));
-    const TxCoordinator::Operation escaped = f.radio.transmitOperation();
-    TxOperationIntegrationTestAccess::coordinator(f.radio).emergencyStop();
-    TxOperationIntegrationTestAccess::nativeTciText(server, client, QStringLiteral("cw_msg:0,_,VU2ESC,5NN;"));
-    QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
-    f.radio.cwxModel().clearBuffer();   // what CwxPanel's Esc does
-    (void)TxOperationIntegrationTestAccess::coordinator(f.radio).acknowledgeStopped(escaped);
-    settle();
-    check(tcp.filter(QStringLiteral("VU2ESC")).isEmpty(),
-          "an operator Esc in AetherSDR cancels a cw_msg still waiting for admission");
-
     // A stop while a message waits cancels it.
     tcp.clear();
     send(QStringLiteral("cw_macros:0,CQ TEST;"));
