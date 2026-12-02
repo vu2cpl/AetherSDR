@@ -2214,8 +2214,9 @@ void MainWindow::onSliceAdded(SliceModel* s)
         } else if (savedDax > 0) {
             qCDebug(lcDax) << "MainWindow: skipping last-session DAX restore"
                            << key << "=" << savedDax
-                           << "for mid-session slice add, id" << s->sliceId()
-                           << "(#4558)";
+                           << (radioHasDax ? "for mid-session slice add, id"
+                                           : "on a radio without DAX channels, slice")
+                           << s->sliceId() << "(#4558)";
         }
     }
 

@@ -542,10 +542,14 @@ After capture channel canonicalization, `onTxAudioReady()` uses this ordering:
    processors directly in the user-selected order. The default order is Tube,
    EQ, Comp, PUDU, Reverb (the TX gate and de-esser are retired; RN2 runs
    ahead of the strip).
-7. **PC mic gain**: `setPcMicGain(0..100)` maps to `0.0..1.0` and attenuates the
-   48 kHz float samples. It is not a boost stage. On a host-modulating radio it
-   stays at 100: the MIC slider sets the modulator's gain there instead
-   (`gui/PcMicGain.h`).
+7. **PC mic gain and boost**: `setPcMicGain(0..100)` maps to `0.0..1.0` and
+   attenuates the 48 kHz float samples. `setPcMicBoostDb(0..24)` (setting
+   `PcMicBoostDb`, the `+dB` combo beside the mic slider) multiplies a boost
+   onto it for quiet capture devices such as Bluetooth hands-free headsets.
+   The product is capped at +24 dB in `TxVoiceProcessor::setMicGain()`; the
+   final limiter below holds the boosted peaks. RADE does not use the boost.
+   On a host-modulating radio the gain stays at 100: the MIC slider sets the
+   modulator's gain there instead (`gui/PcMicGain.h`).
 8. **Quindar tone**: `ClientQuindarTone::process()` inserts Quindar tones at
    48 kHz after PC mic gain and before the final limiter.
 9. **Final limiter**: `ClientFinalLimiter::process()` runs at 48 kHz after all

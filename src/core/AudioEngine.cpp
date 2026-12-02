@@ -5981,6 +5981,19 @@ void AudioEngine::processMixedRxAudioData(const QByteArray& pcm,
             for (int i = 0; i < nSamples; ++i) dst[i] = src[i] * gain;
             output = &trimmed;
         }
+        // During TX the main stream is the radio's monitor audio; apply the
+        // operator's monitor level where the radio itself does not.
+        QByteArray monitored;
+        if (source == RxDspSource::Main && !externalSource && bypassRxChainForTx
+            && m_clientMonitorActive.load()) {
+            const float gain = m_clientMonitorGain.load();
+            monitored.resize(output->size());
+            const auto* src = reinterpret_cast<const float*>(output->constData());
+            auto* dst = reinterpret_cast<float*>(monitored.data());
+            const int nSamples = output->size() / static_cast<int>(sizeof(float));
+            for (int i = 0; i < nSamples; ++i) dst[i] = src[i] * gain;
+            output = &monitored;
+        }
         QByteArray panned;
         if (applyOutputPan && sourcePan() != 50) {
             panned = *output;
@@ -9963,7 +9976,7 @@ void AudioEngine::onTxAudioReady()
     // Radio-authoritative mode/passband filtering remains downstream.
     m_txVoiceProcessor->setStageOrder(
         m_txChainPacked.load(std::memory_order_acquire));
-    m_txVoiceProcessor->setMicGain(m_pcMicGain.load());
+    m_txVoiceProcessor->setMicGain(m_pcMicGain.load() * m_pcMicBoost.load());
     m_txVoiceProcessor->setRnnoiseEnabled(m_rn2TxEnabled.load());
     // Both routes return the same transport Int16 in `data`, so every tap,
     // monitor, meter and the Opus encoder below are untouched by this branch.

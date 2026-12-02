@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <QBuffer>
@@ -170,6 +171,15 @@ public:
     // (which taps post-trim) reads what hits the speakers.  Mirrors
     // ClientFinalLimiter::outputTrimDb on the TX side.
     void  setRxOutputTrimDb(float db) { m_rxOutputTrimDb.store(db); }
+    // Client-side TX monitor level for radios whose monitor level does not
+    // reach the streamed audio (TxMonitorControl::clientAppliesLevel). While
+    // the radio transmits and `active`, main RX playback is scaled by the
+    // squared level, so 50 % is about -12 dB and 0 % is silent.
+    void  setClientMonitorLevel(bool active, int levelPercent) {
+        const float l = qBound(0, levelPercent, 100) / 100.0f;
+        m_clientMonitorGain.store(l * l);
+        m_clientMonitorActive.store(active);
+    }
     float rxOutputTrimDb() const { return m_rxOutputTrimDb.load(); }
 
     // Total of the RX chain gains that are one number regardless of what the
@@ -307,6 +317,14 @@ public:
 
     // Client-side PC mic gain (0-100 → 0.0-1.0, applied before Opus encoding)
     void setPcMicGain(int level) { m_pcMicGain.store(qBound(0, level, 100) / 100.0f); }
+    // Client-side PC mic boost in dB (0..kMaxPcMicBoostDb), multiplied onto the
+    // PC mic gain for the SSB voice path only. For quiet capture devices such
+    // as Bluetooth hands-free headsets, whose speech sits far below full scale
+    // and which get no OS-level gain. RADE keeps its unity-capped Int16 gain.
+    static constexpr int kMaxPcMicBoostDb = 24;
+    void setPcMicBoostDb(int db) {
+        m_pcMicBoost.store(std::pow(10.0f, qBound(0, db, kMaxPcMicBoostDb) / 20.0f));
+    }
     int pcMicGain() const { return qRound(m_pcMicGain.load() * 100.0f); }
 
     // Opus TX encoding for SmartLink compressed audio
@@ -1193,6 +1211,7 @@ private:
     QByteArray    m_daxPreTxBuffer;      // short rolling pre-TX buffer for low-latency DAX mode
     std::atomic<bool> m_radeMode{false}; // RADE digital voice mode active (atomic: cross-thread)
     std::atomic<float> m_pcMicGain{1.0f};     // client-side PC mic gain (0.0-1.0)
+    std::atomic<float> m_pcMicBoost{1.0f};    // client-side PC mic boost, linear (>= 1.0)
     std::atomic<bool>  m_daxTxMode{false};    // DAX TX mode: VirtualAudioBridge handles TX
     QElapsedTimer      m_txSourceStartTime;
     std::atomic<bool>  m_txInputDeviceMissing{false};
@@ -1263,6 +1282,8 @@ private:
     QAudioDevice m_inputDevice;
     std::atomic<float> m_rxVolume{1.0f};
     std::atomic<bool>  m_rxBoost{false};  // 50% software gain boost (#1445)
+    std::atomic<bool>  m_clientMonitorActive{false};
+    std::atomic<float> m_clientMonitorGain{1.0f};
     std::atomic<float> m_rxOutputTrimDb{0.0f};  // ±12 dB linear trim, post-boost
     std::atomic<int>   m_rxPan{50};       // 0=left, 50=centre, 100=right (#1460)
     std::atomic<int>   m_rxBufferCapMs{100}; // RX buffer cap in ms (#1505; default lowered 200->100 for #3193)
