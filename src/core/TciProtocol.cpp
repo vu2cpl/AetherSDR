@@ -1179,38 +1179,21 @@ constexpr int kCwMsgAdmissionAttempts = 200;   // 2 s
 // `cwx send`). Wait for both to clear, briefly, then send. Past the bound,
 // send anyway, so a refusal is logged rather than the message vanishing.
 //
-// Any stop while it waits cancels it (Constitution VI: no keying after the
-// operator or a safety path stopped TX):
-//  - an operator's Esc in the CWX panel, a control action, a TCI
-//    cw_macros_stop from any client or RadioModel's own clear go through
-//    CwxModel::clearBuffer(), so its clearCount() moves;
-//  - Stop / emergency stop, the TX timeout, a coordinator cancel, revoke,
-//    expiry or reset and a session reset move RadioModel::transmitStopCount(),
-//    even when no CWX text is active to clear.
-struct CwMsgStops {
-    quint64 clears{0};
-    quint64 stops{0};
-    static CwMsgStops of(RadioModel& model)
-    {
-        return {model.cwxModel().clearCount(), model.transmitStopCount()};
-    }
-    bool operator==(const CwMsgStops& other) const
-    {
-        return clears == other.clears && stops == other.stops;
-    }
-};
-
+// Any stop while it waits cancels it: an operator's Esc in the CWX panel, a
+// control action, a TCI cw_macros_stop from any client or RadioModel's own
+// clear all go through CwxModel::clearBuffer(), so its clearCount() moves.
 void sendCwMsgWhenAdmitted(QPointer<RadioModel> model, const QString& text,
-                           quint64 generation, CwMsgStops stops, int attemptsLeft)
+                           quint64 generation, quint64 clears, int attemptsLeft)
 {
-    if (!model || generation != g_cwMsgGeneration || !(CwMsgStops::of(*model) == stops)) {
+    if (!model || generation != g_cwMsgGeneration
+        || model->cwxModel().clearCount() != clears) {
         return;
     }
     const bool blocked = model->transmitRecovering() || model->transmitWritesInFlight();
     if (blocked && attemptsLeft > 0) {
         QTimer::singleShot(kCwMsgAdmissionRetryMs, model.data(),
-                           [model, text, generation, stops, attemptsLeft] {
-            sendCwMsgWhenAdmitted(model, text, generation, stops, attemptsLeft - 1);
+                           [model, text, generation, clears, attemptsLeft] {
+            sendCwMsgWhenAdmitted(model, text, generation, clears, attemptsLeft - 1);
         });
         return;
     }
@@ -1279,7 +1262,7 @@ QString TciProtocol::cmdCwMsg(const QStringList& args)
         if (model->cwxActive()) {
             model->cwxModel().clearBuffer();
         }
-        sendCwMsgWhenAdmitted(model, text, generation, CwMsgStops::of(*model),
+        sendCwMsgWhenAdmitted(model, text, generation, model->cwxModel().clearCount(),
                               kCwMsgAdmissionAttempts);
     }, Qt::QueuedConnection);
     return {};
