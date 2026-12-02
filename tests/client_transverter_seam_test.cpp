@@ -398,6 +398,8 @@ static void enteringACappedTransverterLowersTheRadioAndLeavingRestores()
           "MOX keys once the radio reports power at the cap");
     f.radio.transmitModel().setMox(false);
     f.slice->setFrequency(14.074);
+    // Since #7373 the transverter is left when the radio reports the new dial.
+    f.backend->reportFrequency(14.074);
     check(f.backend->rfPowers == (QVector<int>{5, 50}),
           "leaving the transverter writes the earlier power back");
 }
@@ -895,6 +897,12 @@ static void tciTxEnableFollowsTheActiveTransverter()
     f.backend->reportFrequency(7.100);
     check(TciProtocol::transmitPermitted(&f.radio, f.slice) && published > before,
           "the radio's dial leaving the IF makes it true again and re-broadcasts it");
+    // Local Max Power cap: a transverter with a Max Power may transmit, so
+    // tx_enable stays true on it; the power check is made at key time.
+    f.radio.setClientTransverters(cappedList());
+    f.slice->setFrequency(10489.540);
+    check(f.active("QO-100") && TciProtocol::transmitPermitted(&f.radio, f.slice),
+          "on a transverter with a Max Power TCI tx_enable is true");
 }
 
 // jensenpat's review of #7373, item 2: a client that honours vfo_limits must
